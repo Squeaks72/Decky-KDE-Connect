@@ -1,75 +1,72 @@
-import os
+import asyncio, json, os, sys
 
-from click import get_app_dir
-import decky_plugin
-from pathlib import Path
-import json
-import os
-import subprocess
-import sys
-import shutil
-import time
-import asyncio
-import traceback
+import decky
 
-logger = decky_plugin.logger
+sys.path.insert(0, os.path.join(decky.DECKY_PLUGIN_DIR, "py_modules"))
+import kdc  # noqa: E402
 
-std_out_file = open(Path(decky_plugin.DECKY_PLUGIN_LOG_DIR) / "std-out.log", "w")
-std_err_file = open(Path(decky_plugin.DECKY_PLUGIN_LOG_DIR) / "std-err.log", "w")
+SETTINGS = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
+
 
 class Plugin:
-    _enabled = False
-
-    async def is_enabled(self):
-        return Plugin._enabled
-
-    async def kdeconnect_runner(self):
-        await asyncio.sleep(10)
-        decky_plugin.logger.info("KDE Connecter started")
-        script_path = str(Path(decky_plugin.DECKY_PLUGIN_DIR) / "run_kde_connect.sh")
-        last_display = None
-        proc = None
-        while True:
-            try:
-                if not Plugin._enabled:
-                    last_display = None
-                    await asyncio.sleep(1.0)
-                    continue
-                display = ":0"
-                ret = subprocess.run(["xprop","-d",":0","-root"], capture_output=True)
-                app_id = None
-                for line in ret.stdout.decode("utf-8").split("\n"):
-                    if "GAMESCOPE_FOCUSED_APP(CARDINAL)" in line:
-                        app_id = line.split(" = ")[1]
-
-                if app_id is None:
-                    await asyncio.sleep(0.5)
-                    continue
-
-                if app_id != "769":
-                    display = ":1"
-
-                if display != last_display:
-                    last_display = display
-                    ret = subprocess.run(["pkill","kdeconnectd"])
-                    proc = subprocess.Popen([script_path, display, "&"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                    logger.info(proc)
-                    logger.debug(f"Starting KDE connect on DISPLAY {last_display}")
-            except Exception:
-                logger.info(traceback.format_exc())
-            await asyncio.sleep(0.5)
-
-    async def set_enabled(self, enabled):
-        logger.info(enabled)
-        logger.info(type(enabled)) 
-        if Plugin._enabled == True and enabled == False:
-            ret = subprocess.run(["pkill","kdeconnectd"])
-        Plugin._enabled = enabled
-
     async def _main(self):
         try:
-            loop = asyncio.get_event_loop()
-            Plugin._runner_task = loop.create_task(Plugin.kdeconnect_runner(self))
-            decky_plugin.logger.info("Initialized")
-        except Exception:
-            decky_plugin.logger.exception("main")
+            with open(SETTINGS) as f:
+                self.enabled = json.load(f).get("enabled") is True
+        except (OSError, ValueError):
+            self.enabled = False
+        self.lock = asyncio.Lock()
+        self.error = ""
+        self.worker = asyncio.create_task(self._keep())
+
+    async def _unload(self):
+        self.worker.cancel()
+        async with self.lock:
+            await asyncio.to_thread(kdc.stop)
+
+    async def _sync(self):
+        async with self.lock:
+            try:
+                await asyncio.to_thread(kdc.sync, self.enabled)
+                self.error = ""
+            except Exception as e:
+                if str(e) != self.error:
+                    decky.logger.exception("KDE Connect")
+                self.error = str(e)
+
+    async def _keep(self):
+        while True:
+            await self._sync()
+            await asyncio.sleep(10)
+
+    async def set_enabled(self, enabled):
+        self.enabled = enabled is True
+        os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
+        with open(SETTINGS, "w") as f:
+            json.dump({"enabled": self.enabled}, f)
+        await self._sync()
+        return await self.state()
+
+    async def state(self):
+        s = {"enabled": self.enabled, "running": False, "devices": [], "error": self.error}
+        try:
+            s["running"] = await asyncio.to_thread(kdc.running)
+            if s["running"]:
+                s["devices"] = await asyncio.to_thread(kdc.devices)
+        except Exception as e:
+            s["error"] = s["error"] or str(e)
+        return s
+
+    async def act(self, device, action):
+        try:
+            await asyncio.to_thread(kdc.act, device, action)
+            return ""
+        except Exception as e:
+            return str(e)
+
+    async def refresh(self):
+        try:
+            await asyncio.to_thread(kdc.refresh)
+            return ""
+        except Exception as e:
+            return str(e)
